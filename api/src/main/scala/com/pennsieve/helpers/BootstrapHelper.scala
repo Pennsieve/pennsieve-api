@@ -210,6 +210,18 @@ trait BaseBootstrapHelper {
   lazy val urlShortenerClient: UrlShortenerClient =
     new BitlyUrlShortenerClient(Http(), config.as[String]("bitly.access_token"))
 
+  lazy val downloadBudgetClient: DownloadBudgetClient =
+    Settings.download_service_url match {
+      case Some(url) => new DownloadBudgetClientImpl(Http(), url)
+      case None =>
+        com.typesafe.scalalogging
+          .Logger("com.pennsieve")
+          .warn(
+            "pennsieve.download_service_url is not set: download limits are not checked"
+          )
+        new DisabledDownloadBudgetClient
+    }
+
   lazy val recaptchaClient: AntiSpamChallengeClient = new RecaptchaClient(
     Http(),
     verifyUrl = config.as[String]("recaptcha.site_verify_url"),

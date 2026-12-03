@@ -45,6 +45,14 @@ resource "aws_ssm_parameter" "pennsieve_app_host" {
   value = "https://app.${data.terraform_remote_state.account.outputs.domain_name}"
 }
 
+# download-service (api2): links signed here are charged against its download
+# limits. Empty turns the check off.
+resource "aws_ssm_parameter" "pennsieve_download_service_url" {
+  name  = "/${var.environment_name}/${var.service_name}/pennsieve-download-service-url"
+  type  = "String"
+  value = "https://api2.${data.terraform_remote_state.account.outputs.domain_name}/downloads"
+}
+
 # THIS SHOULD BE POINTING TO THE HEROKU REDIRECT
 resource "aws_ssm_parameter" "pennsieve_discover_app" {
   name  = "/${var.environment_name}/${var.service_name}/pennsieve-discover-app"

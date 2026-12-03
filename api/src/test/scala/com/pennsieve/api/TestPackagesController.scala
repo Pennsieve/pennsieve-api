@@ -35,7 +35,10 @@ import com.pennsieve.dtos.{
 }
 import com.pennsieve.helpers.{
   DataSetTestMixin,
+  DownloadBudgetCharge,
+  DownloadBudgetResult,
   MockAuditLogger,
+  MockDownloadBudgetClient,
   MockObjectStore,
   MockUrlShortenerClient,
   PackagesTestMixin
@@ -95,6 +98,9 @@ class TestPackagesController
   val mockUrlShortenerClient: MockUrlShortenerClient =
     new MockUrlShortenerClient()
 
+  val mockDownloadBudgetClient: MockDownloadBudgetClient =
+    new MockDownloadBudgetClient()
+
   override def afterStart(): Unit = {
     super.afterStart()
 
@@ -105,6 +111,7 @@ class TestPackagesController
         mockAuditLogger,
         new MockObjectStore("test.avi"),
         mockUrlShortenerClient,
+        mockDownloadBudgetClient,
         system,
         system.dispatcher
       ),
@@ -117,6 +124,7 @@ class TestPackagesController
     super.beforeEach()
 
     mockUrlShortenerClient.shortenedUrls.clear()
+    mockDownloadBudgetClient.reset()
 
     dataPackage = packageManager
       .create(
@@ -2541,6 +2549,142 @@ class TestPackagesController
     }
   }
 
+  val limitReachedBody: String =
+    """{"code":"download_limit_reached","scope":"user_daily","limitBytes":500000000000,"resetsAt":"2026-12-03T00:00:00Z","message":"Daily download limit reached."}"""
+
+  def originalAuthorizationHeader(token: String): Map[String, String] =
+    Map(PackagesController.OriginalAuthorizationHeader -> s"Bearer $token")
+
+  test("download-manifest charges the signed bytes as the caller") {
+    val rootPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Image)
+    createTestDownloadFile("file1", rootPackage)
+    createTestDownloadFile("file2.pdf", rootPackage)
+
+    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
+
+    postJson(
+      s"/download-manifest",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(200)
+      parsedBody.extract[DownloadManifestDTO].data.length shouldBe 2
+
+      mockDownloadBudgetClient.charges.toList shouldBe List(
+        DownloadBudgetCharge(dataset.nodeId, 20L, 2, "cognito-token")
+      )
+    }
+  }
+
+  test("download-manifest forwards an api_key query parameter as the token") {
+    val rootPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Image)
+    createTestDownloadFile("file1", rootPackage)
+
+    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
+
+    postJson(
+      s"/download-manifest?api_key=web-app-token",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(200)
+      mockDownloadBudgetClient.charges.map(_.sessionToken).toList shouldBe List(
+        "web-app-token"
+      )
+    }
+  }
+
+  test("download-manifest returns 429 and no URLs when a limit is reached") {
+    val rootPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Image)
+    createTestDownloadFile("file1", rootPackage)
+
+    mockDownloadBudgetClient.nextResult = () =>
+      Future.successful(
+        DownloadBudgetResult.LimitReached(limitReachedBody, Some("3600"))
+      )
+
+    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
+
+    postJson(
+      s"/download-manifest",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(429)
+      response.getHeader("Retry-After") shouldBe "3600"
+      parse(response.body) shouldBe parse(limitReachedBody)
+      response.body should not include ("file://")
+    }
+  }
+
+  test("download-manifest fails open when the check fails") {
+    val rootPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Image)
+    createTestDownloadFile("file1", rootPackage)
+
+    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
+
+    List[() => Future[DownloadBudgetResult]](
+      () =>
+        Future
+          .successful(DownloadBudgetResult.CheckFailed("unexpected status 502")),
+      () => Future.failed(new RuntimeException("connection refused"))
+    ).foreach { result =>
+      mockDownloadBudgetClient.nextResult = result
+
+      postJson(
+        s"/download-manifest",
+        request,
+        headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+          originalAuthorizationHeader("cognito-token")
+      ) {
+        status should equal(200)
+        parsedBody.extract[DownloadManifestDTO].data.length shouldBe 1
+      }
+    }
+    mockDownloadBudgetClient.charges.length shouldBe 2
+  }
+
+  test("download-manifest fails open without a caller session token") {
+    val rootPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Image)
+    createTestDownloadFile("file1", rootPackage)
+
+    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
+
+    postJson(
+      s"/download-manifest",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(200)
+      parsedBody.extract[DownloadManifestDTO].data.length shouldBe 1
+      mockDownloadBudgetClient.charges shouldBe empty
+    }
+  }
+
+  test("download-manifest charges nothing for an empty collection") {
+    val emptyPackage =
+      createTestDownloadPackage("root", packageType = PackageType.Collection)
+
+    val request = s"""{"nodeIds": ["${emptyPackage.nodeId}"]}"""
+
+    postJson(
+      s"/download-manifest",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(200)
+      mockDownloadBudgetClient.charges shouldBe empty
+    }
+  }
+
   test(
     "download-manifest produces a manifest for a simple package with one file"
   ) {
@@ -3728,6 +3872,72 @@ class TestPackagesController
       parsedBody
         .extract[DownloadItemResponse]
         .url shouldBe "file://s3bucketName/s3Path"
+    }
+  }
+
+  def createSizedSourceFile(size: Long): File =
+    fileManager
+      .create(
+        "Source File",
+        FileType.PDF,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.Source,
+        processingState = FileProcessingState.Unprocessed,
+        size
+      )
+      .await
+      .value
+
+  test("get presigned url charges the file's size") {
+    val file = createSizedSourceFile(1024L)
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(200)
+      mockDownloadBudgetClient.charges.toList shouldBe List(
+        DownloadBudgetCharge(dataset.nodeId, 1024L, 1, "cognito-token")
+      )
+    }
+  }
+
+  test("get presigned url returns 429 when a limit is reached") {
+    val file = createSizedSourceFile(1024L)
+    mockDownloadBudgetClient.nextResult = () =>
+      Future.successful(
+        DownloadBudgetResult.LimitReached(limitReachedBody, Some("60"))
+      )
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(429)
+      response.getHeader("Retry-After") shouldBe "60"
+      parse(response.body) shouldBe parse(limitReachedBody)
+    }
+  }
+
+  test("presign redirect returns 429 when a limit is reached") {
+    val file = createSizedSourceFile(1024L)
+    mockDownloadBudgetClient.nextResult = () =>
+      Future.successful(
+        DownloadBudgetResult.LimitReached(limitReachedBody, Some("60"))
+      )
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}/presign/",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
+        originalAuthorizationHeader("cognito-token")
+    ) {
+      status should equal(429)
+      response.getHeader("Location") shouldBe null
+      parse(response.body) shouldBe parse(limitReachedBody)
     }
   }
 
