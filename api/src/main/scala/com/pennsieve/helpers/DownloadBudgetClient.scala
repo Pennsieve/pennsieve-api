@@ -19,12 +19,23 @@ package com.pennsieve.helpers
 import akka.actor.ActorSystem
 import akka.http.scaladsl.HttpExt
 import akka.http.scaladsl.model._
-import akka.http.scaladsl.model.headers.{ Authorization, OAuth2BearerToken }
+import akka.http.scaladsl.model.headers.RawHeader
 import akka.pattern.after
+import com.amazonaws.DefaultRequest
+import com.amazonaws.auth.{
+  AWS4Signer,
+  AWSCredentialsProvider,
+  DefaultAWSCredentialsProviderChain
+}
+import com.amazonaws.http.HttpMethodName
 import io.circe.Json
 
+import java.io.ByteArrayInputStream
+import java.net.URI
+import java.nio.charset.StandardCharsets
 import scala.concurrent.duration._
 import scala.concurrent.{ ExecutionContext, Future, TimeoutException }
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 sealed trait DownloadBudgetResult
@@ -44,28 +55,48 @@ object DownloadBudgetResult {
 }
 
 /**
+  * Bytes about to be signed for download by `userNodeId`, from a dataset in
+  * workspace `organizationNodeId`.
+  */
+case class DownloadBudgetCharge(
+  userNodeId: String,
+  organizationNodeId: String,
+  datasetNodeId: String,
+  bytes: Long,
+  files: Int
+)
+
+/**
   * Charges bytes about to be signed for download against the download limits
   * kept by download-service (500 GB/day per user, 3 TB/week per workspace):
   *
-  *   POST {download-service}/budget/charges?dataset_id={datasetNodeId}
+  *   POST {download-service}/budget/charges
   *
-  * The call is made as the caller, with their own session token; the API
-  * Gateway authorizer in front of download-service checks that they can view
-  * the dataset's files.
+  * It is a service call, signed with SigV4 with the api's own AWS credentials
+  * (the ECS task role). The user and workspace are in the body.
   */
 trait DownloadBudgetClient {
-  def charge(
-    datasetNodeId: String,
-    bytes: Long,
-    files: Int,
-    sessionToken: String
-  ): Future[DownloadBudgetResult]
+  def charge(charge: DownloadBudgetCharge): Future[DownloadBudgetResult]
 }
 
 object DownloadBudgetClient {
   // Fixed marker on the log line written whenever a check fails and the
   // download goes ahead anyway. A CloudWatch log metric filter counts it.
   val CheckFailedMarker: String = "download_budget_check_failed"
+
+  val ServiceName: String = "pennsieve-api"
+
+  def body(charge: DownloadBudgetCharge): String =
+    Json
+      .obj(
+        "userNodeId" -> Json.fromString(charge.userNodeId),
+        "organizationNodeId" -> Json.fromString(charge.organizationNodeId),
+        "datasetNodeId" -> Json.fromString(charge.datasetNodeId),
+        "bytes" -> Json.fromLong(charge.bytes),
+        "files" -> Json.fromInt(charge.files),
+        "service" -> Json.fromString(ServiceName)
+      )
+      .noSpaces
 }
 
 /**
@@ -74,7 +105,10 @@ object DownloadBudgetClient {
 class DownloadBudgetClientImpl(
   httpClient: HttpExt,
   baseUrl: String,
-  timeout: FiniteDuration = 3.seconds
+  timeout: FiniteDuration = 3.seconds,
+  region: String = "us-east-1",
+  credentialsProvider: AWSCredentialsProvider =
+    DefaultAWSCredentialsProviderChain.getInstance()
 )(implicit
   executionContext: ExecutionContext,
   system: ActorSystem
@@ -82,47 +116,81 @@ class DownloadBudgetClientImpl(
 
   import DownloadBudgetResult._
 
-  private val chargesUri: Uri =
-    Uri(s"${baseUrl.stripSuffix("/")}/budget/charges")
+  private val chargesUri: URI =
+    URI.create(s"${baseUrl.stripSuffix("/")}/budget/charges")
 
-  override def charge(
-    datasetNodeId: String,
-    bytes: Long,
-    files: Int,
-    sessionToken: String
-  ): Future[DownloadBudgetResult] = {
-    val request = HttpRequest(
-      method = HttpMethods.POST,
-      uri = chargesUri.withQuery(Uri.Query("dataset_id" -> datasetNodeId)),
-      headers = List(Authorization(OAuth2BearerToken(sessionToken))),
-      entity = HttpEntity(
-        ContentTypes.`application/json`,
-        Json
-          .obj("bytes" -> Json.fromLong(bytes), "files" -> Json.fromInt(files))
-          .noSpaces
+  // akka-http sets these itself, from the URI and the entity, and drops them
+  // when given as raw headers. The values it sends match the signed ones.
+  private val headersSetByAkka: Set[String] = Set("host", "content-type")
+
+  /**
+    * SigV4 headers (Authorization, X-Amz-Date, X-Amz-Security-Token) for a
+    * POST of `body` to the charges route, as execute-api.
+    */
+  private def signedHeaders(body: Array[Byte]): List[HttpHeader] = {
+    val signable = new DefaultRequest[Void]("execute-api")
+    signable.setHttpMethod(HttpMethodName.POST)
+    signable.setEndpoint(
+      new URI(
+        chargesUri.getScheme,
+        null,
+        chargesUri.getHost,
+        chargesUri.getPort,
+        null,
+        null,
+        null
       )
     )
+    signable.setResourcePath(chargesUri.getRawPath)
+    signable.addHeader("Content-Type", "application/json")
+    signable.setContent(new ByteArrayInputStream(body))
 
-    val call: Future[DownloadBudgetResult] =
-      httpClient.singleRequest(request).flatMap { response =>
-        response.status.intValue match {
-          case 204 =>
-            response.discardEntityBytes()
-            Future.successful(Allowed)
-          case 429 =>
-            response.entity.toStrict(timeout).map { strict =>
-              LimitReached(
-                strict.data.utf8String,
-                response.headers
-                  .find(_.is("retry-after"))
-                  .map(_.value)
-              )
-            }
-          case status =>
-            response.discardEntityBytes()
-            Future.successful(CheckFailed(s"unexpected status $status"))
-        }
+    val signer = new AWS4Signer()
+    signer.setServiceName("execute-api")
+    signer.setRegionName(region)
+    signer.sign(signable, credentialsProvider.getCredentials)
+
+    signable.getHeaders.asScala.toList
+      .filterNot { case (name, _) => headersSetByAkka(name.toLowerCase) }
+      .map { case (name, value) => RawHeader(name, value) }
+  }
+
+  override def charge(
+    charge: DownloadBudgetCharge
+  ): Future[DownloadBudgetResult] = {
+    val body =
+      DownloadBudgetClient.body(charge).getBytes(StandardCharsets.UTF_8)
+
+    val call: Future[DownloadBudgetResult] = for {
+      // Getting credentials can block on a refresh from the ECS endpoint.
+      headers <- Future(signedHeaders(body))
+      response <- httpClient.singleRequest(
+        HttpRequest(
+          method = HttpMethods.POST,
+          uri = Uri(chargesUri.toString),
+          headers = headers,
+          entity = HttpEntity(ContentTypes.`application/json`, body)
+        )
+      )
+      result <- response.status.intValue match {
+        case 204 =>
+          response.discardEntityBytes()
+          Future.successful(Allowed)
+        case 429 =>
+          response.entity.toStrict(timeout).map { strict =>
+            LimitReached(
+              strict.data.utf8String,
+              response.headers
+                .find(_.is("retry-after"))
+                .map(_.value)
+            )
+          }
+        case status =>
+          // A 403 means the call was not SigV4-authorized.
+          response.discardEntityBytes()
+          Future.successful(CheckFailed(s"unexpected status $status"))
       }
+    } yield result
 
     val timedOut: Future[DownloadBudgetResult] =
       after(timeout, system.scheduler)(
@@ -143,10 +211,7 @@ class DownloadBudgetClientImpl(
   */
 class DisabledDownloadBudgetClient extends DownloadBudgetClient {
   override def charge(
-    datasetNodeId: String,
-    bytes: Long,
-    files: Int,
-    sessionToken: String
+    charge: DownloadBudgetCharge
   ): Future[DownloadBudgetResult] =
     Future.successful(DownloadBudgetResult.Allowed)
 }

@@ -50,7 +50,7 @@ resource "aws_ssm_parameter" "pennsieve_app_host" {
 resource "aws_ssm_parameter" "pennsieve_download_service_url" {
   name  = "/${var.environment_name}/${var.service_name}/pennsieve-download-service-url"
   type  = "String"
-  value = "https://api2.${data.terraform_remote_state.account.outputs.domain_name}/downloads"
+  value = data.terraform_remote_state.download_service.outputs.api_url
 }
 
 # THIS SHOULD BE POINTING TO THE HEROKU REDIRECT

@@ -9,43 +9,42 @@ day per user, 3 TB a week per workspace) before returning any link:
 - `GET /packages/:packageId/files/:id` (also with `short=true`)
 - `GET /packages/:packageId/files/:id/presign/...`
 
-The charge is `POST {download-service}/budget/charges?dataset_id={datasetNodeId}`
-with `{"bytes": N, "files": N}`, made as the caller with their own session token.
+The charge is a service call, `POST {download-service}/budget/charges`, signed
+with SigV4 (service `execute-api`, us-east-1) with the api's own AWS
+credentials (the ECS task role). No user token is forwarded. The body names
+who is downloading what:
+
+```json
+{"userNodeId": "N:user:…", "organizationNodeId": "N:organization:…",
+ "datasetNodeId": "N:dataset:…", "bytes": 123, "files": 2, "service": "pennsieve-api"}
+```
+
+`organizationNodeId` is the workspace the dataset is in (the request's
+secure container organization, whose schema holds the dataset). With several
+datasets in one manifest, the first one is reported.
 
 | download-service answers | the endpoint |
 | --- | --- |
 | 204 | returns the links as before |
 | 429 | returns 429 with download-service's JSON body and `Retry-After`, no links |
-| anything else, a timeout (3 s) or no caller token | returns the links (fails open) and logs an error |
+| anything else (403 = not SigV4-authorized), a timeout (3 s) or an error | returns the links (fails open) and logs an error |
 
 ## Configuration
 
 `PENNSIEVE_DOWNLOAD_SERVICE_URL` (`pennsieve.download_service_url`): the
 download-service base URL, e.g. `https://api2.pennsieve.net/downloads`. Set
-from the `pennsieve-download-service-url` SSM parameter in `api/terraform`.
-Empty or unset turns the check off; a warning is logged once at startup.
+from the `pennsieve-download-service-url` SSM parameter in `api/terraform`
+(download-service's `api_url` output). Empty or unset turns the check off; a
+warning is logged once at startup.
 
-## Caller token
-
-The gateway replaces the `Authorization` header with its internal JWT, which
-download-service does not accept. The caller's own token is taken from, in
-order: the `X-Original-Authorization` header (`Bearer <token>`), the
-`session`, `access_token` or `api_key` query parameter (the web app sends
-`api_key`), or the `X-SESSION-ID` header. Clients that send only an
-`Authorization` header (the Python client, scripts) need the gateway to set
-`X-Original-Authorization`:
-
-```nginx
-# gateway templates/auth_settings.conf.tmpl
-proxy_set_header X-Original-Authorization $auth_token;
-```
-
-Until it does, their downloads fail open with `reason=[no caller session token]`.
+`api/terraform` also grants the api's task role `execute-api:Invoke` on
+download-service's `budget_charges_route_arn` output, so download-service must
+be applied with that output before the api.
 
 ## Alarm
 
 Every fail-open writes one error line starting with
-`download_budget_check_failed`, with the reason, user, dataset, bytes and
-files (never the token). Count it with a CloudWatch log metric filter on the
-api's log group, filter pattern `"download_budget_check_failed"`, and alarm on
-the metric.
+`download_budget_check_failed`, with the reason, user, workspace, dataset,
+bytes and files. `api/terraform/cloudwatch.tf` counts these lines in the ECS
+cluster's log group as `Pennsieve/API` `DownloadBudgetCheckFailures`, and
+alarms when the sum over 5 minutes is above 0.

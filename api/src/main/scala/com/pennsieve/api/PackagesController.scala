@@ -48,7 +48,6 @@ import org.scalatra._
 import org.scalatra.swagger.Swagger
 
 import java.net.URL
-import javax.servlet.http.HttpServletRequest
 import scala.collection.immutable
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.Try
@@ -137,34 +136,6 @@ object PackagesController {
   val ScanPendingMessage: String =
     "This file is still being scanned for malware. It will be available to download shortly."
 
-  // Set by the gateway to the caller's own session token: the one it
-  // exchanged for the internal JWT that replaces the Authorization header.
-  val OriginalAuthorizationHeader: String = "X-Original-Authorization"
-
-  /**
-    * The caller's own session token (Cognito JWT), forwarded to
-    * download-service when charging a download. The Authorization header
-    * holds the gateway's internal JWT, which download-service does not
-    * accept. Order follows the gateway's parse_auth_token.conf.
-    */
-  def callerSessionToken(request: HttpServletRequest): Option[String] = {
-    def bearer(value: String): Option[String] =
-      value.split(" ", 2).toList match {
-        case scheme :: token :: Nil
-            if scheme.equalsIgnoreCase(AuthenticatedController.bearerScheme) =>
-          Some(token.trim)
-        case _ => None
-      }
-
-    val header = Option(request.getHeader(OriginalAuthorizationHeader))
-      .flatMap(bearer)
-    val legacy = List("session", "access_token", "api_key")
-      .flatMap(name => Option(request.getParameter(name))) ++
-      Option(request.getHeader("X-SESSION-ID")).toList
-
-    (header.toList ++ legacy).find(_.nonEmpty)
-  }
-
   def scanPending(scanStatus: Option[String]): ActionResult =
     Conflict(
       ScanPendingError(
@@ -211,56 +182,57 @@ class PackagesController(
     * a 429 with download-service's own error body. Any other failure lets the
     * download through: it is logged with a fixed marker that a log metric
     * filter counts, so an alarm can fire.
+    *
+    * Datasets live in their workspace's schema, so the secure container's
+    * organization is the workspace of the dataset being downloaded.
     */
   def chargeDownload(
-    sessionToken: Option[String],
+    secureContainer: SecureAPIContainer,
     datasetNodeId: String,
-    userNodeId: String,
     bytes: Long,
     files: Int
   ): EitherT[Future, ActionResult, Unit] = {
-    def failOpen(reason: String): Either[ActionResult, Unit] = {
-      logger.error(
-        s"${DownloadBudgetClient.CheckFailedMarker} reason=[$reason] user=$userNodeId dataset=$datasetNodeId bytes=$bytes files=$files"
-      )
-      Right(())
-    }
+    val charge = DownloadBudgetCharge(
+      userNodeId = secureContainer.user.nodeId,
+      organizationNodeId = secureContainer.organization.nodeId,
+      datasetNodeId = datasetNodeId,
+      bytes = bytes,
+      files = files
+    )
 
     if (bytes <= 0)
       EitherT.rightT[Future, ActionResult](())
     else
-      sessionToken match {
-        case None =>
-          EitherT.fromEither[Future](failOpen("no caller session token"))
-        case Some(token) =>
-          EitherT(
-            downloadBudgetClient
-              .charge(datasetNodeId, bytes, files, token)
-              .recover {
-                case NonFatal(e) =>
-                  DownloadBudgetResult.CheckFailed(e.toString)
-              }
-              .map[Either[ActionResult, Unit]] {
-                case DownloadBudgetResult.Allowed => Right(())
-                case DownloadBudgetResult.LimitReached(body, retryAfter) =>
-                  // Pass download-service's JSON through unchanged.
-                  val content: Any =
-                    Try(
-                      org.json4s.jackson.JsonMethods
-                        .parse(org.json4s.StringInput(body))
-                    ).getOrElse(body)
-                  Left(
-                    ActionResult(
-                      429,
-                      content,
-                      retryAfter.map("Retry-After" -> _).toMap
-                    )
-                  )
-                case DownloadBudgetResult.CheckFailed(reason) =>
-                  failOpen(reason)
-              }
-          )
-      }
+      EitherT(
+        downloadBudgetClient
+          .charge(charge)
+          .recover {
+            case NonFatal(e) =>
+              DownloadBudgetResult.CheckFailed(e.toString)
+          }
+          .map[Either[ActionResult, Unit]] {
+            case DownloadBudgetResult.Allowed => Right(())
+            case DownloadBudgetResult.LimitReached(body, retryAfter) =>
+              // Pass download-service's JSON through unchanged.
+              val content: Any =
+                Try(
+                  org.json4s.jackson.JsonMethods
+                    .parse(org.json4s.StringInput(body))
+                ).getOrElse(body)
+              Left(
+                ActionResult(
+                  429,
+                  content,
+                  retryAfter.map("Retry-After" -> _).toMap
+                )
+              )
+            case DownloadBudgetResult.CheckFailed(reason) =>
+              logger.error(
+                s"${DownloadBudgetClient.CheckFailedMarker} reason=[$reason] user=${charge.userNodeId} organization=${charge.organizationNodeId} dataset=$datasetNodeId bytes=$bytes files=$files"
+              )
+              Right(())
+          }
+      )
   }
 
   val createPackageOperation = (apiOperation[PackageDTO]("createPackage")
@@ -646,8 +618,6 @@ class PackagesController(
   post("/download-manifest", operation(downloadManifestOperation)) {
 
     new AsyncResult {
-      val sessionToken = callerSessionToken(request)
-
       val result =
         for {
           secureContainer <- getSecureContainer()
@@ -781,8 +751,8 @@ class PackagesController(
             .coreErrorToActionResult()
 
           // Charge the files that got a URL against the download limits. The
-          // counters are per user and workspace; the dataset only authorizes
-          // the call, so with several datasets the first one is used.
+          // counters are per user and workspace, so with several datasets
+          // (all in this workspace) the first one is reported.
           _ <- packageHierarchy.headOption
             .filter(_ => downloadResponse.header.size > 0)
             .traverse(
@@ -792,9 +762,8 @@ class PackagesController(
                     .get(p.datasetId)
                     .coreErrorToActionResult()
                   _ <- chargeDownload(
-                    sessionToken,
+                    secureContainer,
                     dataset.nodeId,
-                    secureContainer.user.nodeId,
                     downloadResponse.header.size,
                     downloadResponse.header.count
                   )
@@ -1100,8 +1069,6 @@ class PackagesController(
   get("/:packageId/files/:id", operation(getFileOperation)) {
 
     new AsyncResult {
-      val sessionToken = callerSessionToken(request)
-
       val result: EitherT[Future, ActionResult, DownloadItemResponse] = for {
         packageId <- paramT[String]("packageId")
         traceId <- getTraceId(request)
@@ -1139,9 +1106,8 @@ class PackagesController(
         else EitherT.rightT[Future, ActionResult](())
 
         _ <- chargeDownload(
-          sessionToken,
+          secureContainer,
           dataset.nodeId,
-          secureContainer.user.nodeId,
           file.size,
           1
         )
@@ -1215,8 +1181,6 @@ class PackagesController(
       )
 
     new AsyncResult {
-      val sessionToken = callerSessionToken(request)
-
       val s3url = for {
         secureContainer <- getSecureContainer()
         traceId <- getTraceId(request)
@@ -1272,9 +1236,8 @@ class PackagesController(
           .toEitherT
           .coreErrorToActionResult()
         _ <- chargeDownload(
-          sessionToken,
+          secureContainer,
           dataset.nodeId,
-          secureContainer.user.nodeId,
           file.size,
           1
         )

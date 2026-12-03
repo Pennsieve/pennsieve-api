@@ -19,13 +19,6 @@ package com.pennsieve.helpers
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.Future
 
-case class DownloadBudgetCharge(
-  datasetNodeId: String,
-  bytes: Long,
-  files: Int,
-  sessionToken: String
-)
-
 /**
   * Records every charge and answers with `nextResult` (Allowed by default).
   */
@@ -42,13 +35,10 @@ class MockDownloadBudgetClient extends DownloadBudgetClient {
   }
 
   override def charge(
-    datasetNodeId: String,
-    bytes: Long,
-    files: Int,
-    sessionToken: String
+    charge: DownloadBudgetCharge
   ): Future[DownloadBudgetResult] = {
     charges.synchronized {
-      charges += DownloadBudgetCharge(datasetNodeId, bytes, files, sessionToken)
+      charges += charge
     }
     nextResult()
   }

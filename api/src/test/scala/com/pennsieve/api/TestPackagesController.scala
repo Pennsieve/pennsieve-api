@@ -2552,10 +2552,16 @@ class TestPackagesController
   val limitReachedBody: String =
     """{"code":"download_limit_reached","scope":"user_daily","limitBytes":500000000000,"resetsAt":"2026-12-03T00:00:00Z","message":"Daily download limit reached."}"""
 
-  def originalAuthorizationHeader(token: String): Map[String, String] =
-    Map(PackagesController.OriginalAuthorizationHeader -> s"Bearer $token")
+  def expectedCharge(bytes: Long, files: Int): DownloadBudgetCharge =
+    DownloadBudgetCharge(
+      userNodeId = loggedInUser.nodeId,
+      organizationNodeId = loggedInOrganization.nodeId,
+      datasetNodeId = dataset.nodeId,
+      bytes = bytes,
+      files = files
+    )
 
-  test("download-manifest charges the signed bytes as the caller") {
+  test("download-manifest charges the signed bytes to the user and workspace") {
     val rootPackage =
       createTestDownloadPackage("root", packageType = PackageType.Image)
     createTestDownloadFile("file1", rootPackage)
@@ -2566,33 +2572,13 @@ class TestPackagesController
     postJson(
       s"/download-manifest",
       request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(200)
       parsedBody.extract[DownloadManifestDTO].data.length shouldBe 2
 
       mockDownloadBudgetClient.charges.toList shouldBe List(
-        DownloadBudgetCharge(dataset.nodeId, 20L, 2, "cognito-token")
-      )
-    }
-  }
-
-  test("download-manifest forwards an api_key query parameter as the token") {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile("file1", rootPackage)
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest?api_key=web-app-token",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-      mockDownloadBudgetClient.charges.map(_.sessionToken).toList shouldBe List(
-        "web-app-token"
+        expectedCharge(20L, 2)
       )
     }
   }
@@ -2612,8 +2598,7 @@ class TestPackagesController
     postJson(
       s"/download-manifest",
       request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(429)
       response.getHeader("Retry-After") shouldBe "3600"
@@ -2640,32 +2625,13 @@ class TestPackagesController
       postJson(
         s"/download-manifest",
         request,
-        headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-          originalAuthorizationHeader("cognito-token")
+        headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
       ) {
         status should equal(200)
         parsedBody.extract[DownloadManifestDTO].data.length shouldBe 1
       }
     }
     mockDownloadBudgetClient.charges.length shouldBe 2
-  }
-
-  test("download-manifest fails open without a caller session token") {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile("file1", rootPackage)
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-      parsedBody.extract[DownloadManifestDTO].data.length shouldBe 1
-      mockDownloadBudgetClient.charges shouldBe empty
-    }
   }
 
   test("download-manifest charges nothing for an empty collection") {
@@ -2677,8 +2643,7 @@ class TestPackagesController
     postJson(
       s"/download-manifest",
       request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(200)
       mockDownloadBudgetClient.charges shouldBe empty
@@ -3895,12 +3860,11 @@ class TestPackagesController
 
     get(
       s"/${dataPackage.nodeId}/files/${file.id}",
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(200)
       mockDownloadBudgetClient.charges.toList shouldBe List(
-        DownloadBudgetCharge(dataset.nodeId, 1024L, 1, "cognito-token")
+        expectedCharge(1024L, 1)
       )
     }
   }
@@ -3914,8 +3878,7 @@ class TestPackagesController
 
     get(
       s"/${dataPackage.nodeId}/files/${file.id}",
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(429)
       response.getHeader("Retry-After") shouldBe "60"
@@ -3932,8 +3895,7 @@ class TestPackagesController
 
     get(
       s"/${dataPackage.nodeId}/files/${file.id}/presign/",
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader() ++
-        originalAuthorizationHeader("cognito-token")
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(429)
       response.getHeader("Location") shouldBe null
