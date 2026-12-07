@@ -48,6 +48,11 @@ object Settings {
   val url_time_limit: Int = config.as[Int]("pennsieve.url_time_limit")
   val scan_wait_on_pending: Boolean =
     config.as[Boolean]("pennsieve.scan_wait_on_pending")
+  val download_service_url: Option[String] =
+    config
+      .as[Option[String]]("pennsieve.download_service_url")
+      .map(_.trim)
+      .filter(_.nonEmpty)
   val bitly_url_time_limit: Int =
     config.as[Int]("bitly.url_time_limit")
 

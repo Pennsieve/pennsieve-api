@@ -56,6 +56,17 @@ data "terraform_remote_state" "discover_service" {
   }
 }
 
+# Import Download Service Data (download limits: the budget charges route)
+data "terraform_remote_state" "download_service" {
+  backend = "s3"
+
+  config = {
+    bucket = "${var.aws_account}-terraform-state"
+    key    = "aws/${data.aws_region.current_region.name}/${var.vpc_name}/${var.environment_name}/download-service/terraform.tfstate"
+    region = "us-east-1"
+  }
+}
+
 # Import DOI Service Data
 data "terraform_remote_state" "doi_service" {
   backend = "s3"

@@ -215,6 +215,7 @@ class ScalatraBootstrap extends LifeCycle with LazyLogging {
         bootstrapHelper.auditLogger,
         bootstrapHelper.objectStore,
         bootstrapHelper.urlShortenerClient,
+        bootstrapHelper.downloadBudgetClient,
         system,
         ec
       )

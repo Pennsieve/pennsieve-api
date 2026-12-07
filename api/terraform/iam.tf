@@ -61,6 +61,13 @@ resource "aws_iam_role_policy" "ssm_iam_role_policy" {
   policy = data.aws_iam_policy_document.ssm_iam_policy_document.json
 }
 
+resource "aws_iam_role_policy" "download_service_iam_role_policy" {
+  role   = var.ecs_task_iam_role_id
+
+  name   = "${var.environment_name}-${var.service_name}-download-service-policy-${data.terraform_remote_state.region.outputs.aws_region_shortname}"
+  policy = data.aws_iam_policy_document.download_service_iam_policy_document.json
+}
+
 resource "aws_iam_role_policy" "sts_iam_role_policy" {
   role   = var.ecs_task_iam_role_id
 
@@ -287,6 +294,16 @@ data "aws_iam_policy_document" "ssm_iam_policy_document" {
     effect    = "Allow"
     actions   = ["secretsmanager:GetSecretValue"]
     resources = ["arn:aws:secretsmanager:::secret/${var.environment_name}/${var.service_name}/*"]
+  }
+}
+
+# Charge signed downloads against download-service's limits (SigV4 service
+# call to POST /downloads/budget/charges).
+data "aws_iam_policy_document" "download_service_iam_policy_document" {
+  statement {
+    effect    = "Allow"
+    actions   = ["execute-api:Invoke"]
+    resources = [data.terraform_remote_state.download_service.outputs.budget_charges_route_arn]
   }
 }
 

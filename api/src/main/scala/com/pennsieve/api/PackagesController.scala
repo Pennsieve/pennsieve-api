@@ -51,6 +51,7 @@ import java.net.URL
 import scala.collection.immutable
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.Try
+import scala.util.control.NonFatal
 
 case class CreatePackageRequest(
   name: String,
@@ -151,6 +152,7 @@ class PackagesController(
   auditLogger: Auditor,
   objectStore: ObjectStore,
   urlShortenerClient: UrlShortenerClient,
+  downloadBudgetClient: DownloadBudgetClient,
   system: ActorSystem,
   asyncExecutor: ExecutionContext,
   scanWaitOnPending: Boolean = Settings.scan_wait_on_pending
@@ -173,6 +175,65 @@ class PackagesController(
 
   implicit val orderByDirectionParam =
     Param.enumParam(OrderByDirection)
+
+  /**
+    * Charge `bytes` about to be signed for download against download-service's
+    * limits (500 GB/day per user, 3 TB/week per workspace). A reached limit is
+    * a 429 with download-service's own error body. Any other failure lets the
+    * download through: it is logged with a fixed marker that a log metric
+    * filter counts, so an alarm can fire.
+    *
+    * Datasets live in their workspace's schema, so the secure container's
+    * organization is the workspace of the dataset being downloaded.
+    */
+  def chargeDownload(
+    secureContainer: SecureAPIContainer,
+    datasetNodeId: String,
+    bytes: Long,
+    files: Int
+  ): EitherT[Future, ActionResult, Unit] = {
+    val charge = DownloadBudgetCharge(
+      userNodeId = secureContainer.user.nodeId,
+      organizationNodeId = secureContainer.organization.nodeId,
+      datasetNodeId = datasetNodeId,
+      bytes = bytes,
+      files = files
+    )
+
+    if (bytes <= 0)
+      EitherT.rightT[Future, ActionResult](())
+    else
+      EitherT(
+        downloadBudgetClient
+          .charge(charge)
+          .recover {
+            case NonFatal(e) =>
+              DownloadBudgetResult.CheckFailed(e.toString)
+          }
+          .map[Either[ActionResult, Unit]] {
+            case DownloadBudgetResult.Allowed => Right(())
+            case DownloadBudgetResult.LimitReached(body, retryAfter) =>
+              // Pass download-service's JSON through unchanged.
+              val content: Any =
+                Try(
+                  org.json4s.jackson.JsonMethods
+                    .parse(org.json4s.StringInput(body))
+                ).getOrElse(body)
+              Left(
+                ActionResult(
+                  429,
+                  content,
+                  retryAfter.map("Retry-After" -> _).toMap
+                )
+              )
+            case DownloadBudgetResult.CheckFailed(reason) =>
+              logger.error(
+                s"${DownloadBudgetClient.CheckFailedMarker} reason=[$reason] user=${charge.userNodeId} organization=${charge.organizationNodeId} dataset=$datasetNodeId bytes=$bytes files=$files"
+              )
+              Right(())
+          }
+      )
+  }
 
   val createPackageOperation = (apiOperation[PackageDTO]("createPackage")
     summary "creates a new package"
@@ -689,6 +750,26 @@ class PackagesController(
             )
             .coreErrorToActionResult()
 
+          // Charge the files that got a URL against the download limits. The
+          // counters are per user and workspace, so with several datasets
+          // (all in this workspace) the first one is reported.
+          _ <- packageHierarchy.headOption
+            .filter(_ => downloadResponse.header.size > 0)
+            .traverse(
+              p =>
+                for {
+                  dataset <- secureContainer.datasetManager
+                    .get(p.datasetId)
+                    .coreErrorToActionResult()
+                  _ <- chargeDownload(
+                    secureContainer,
+                    dataset.nodeId,
+                    downloadResponse.header.size,
+                    downloadResponse.header.count
+                  )
+                } yield ()
+            )
+
         } yield downloadResponse
 
       override val is = result.value.map(OkResult)
@@ -1024,6 +1105,13 @@ class PackagesController(
           EitherT.leftT[Future, Unit](scanPending(file.scan.status))
         else EitherT.rightT[Future, ActionResult](())
 
+        _ <- chargeDownload(
+          secureContainer,
+          dataset.nodeId,
+          file.size,
+          1
+        )
+
         url <- if (!short)
           objectStore
             .getPresignedUrl(
@@ -1147,6 +1235,13 @@ class PackagesController(
           .log(traceId)
           .toEitherT
           .coreErrorToActionResult()
+        // Only the whole file is a download. A path names one piece of a
+        // processed file (the slide viewer's slide.dzi and its tiles), which
+        // is viewing; charging the file's size per tile would use up a
+        // user's daily limit in one session.
+        _ <- if (filePath.forall(_.isEmpty))
+          chargeDownload(secureContainer, dataset.nodeId, file.size, 1)
+        else EitherT.rightT[Future, ActionResult](())
         fileName = filePath.getOrElse("") //filePath might be empty if the whole key
         url <- objectStore
           .getPresignedUrl(
