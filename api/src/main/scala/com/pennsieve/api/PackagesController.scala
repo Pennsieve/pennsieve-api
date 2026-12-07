@@ -1235,12 +1235,13 @@ class PackagesController(
           .log(traceId)
           .toEitherT
           .coreErrorToActionResult()
-        _ <- chargeDownload(
-          secureContainer,
-          dataset.nodeId,
-          file.size,
-          1
-        )
+        // Only the whole file is a download. A path names one piece of a
+        // processed file (the slide viewer's slide.dzi and its tiles), which
+        // is viewing; charging the file's size per tile would use up a
+        // user's daily limit in one session.
+        _ <- if (filePath.forall(_.isEmpty))
+          chargeDownload(secureContainer, dataset.nodeId, file.size, 1)
+        else EitherT.rightT[Future, ActionResult](())
         fileName = filePath.getOrElse("") //filePath might be empty if the whole key
         url <- objectStore
           .getPresignedUrl(

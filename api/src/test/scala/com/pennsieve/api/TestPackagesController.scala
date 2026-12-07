@@ -3903,6 +3903,23 @@ class TestPackagesController
     }
   }
 
+  test("presign with a path (slide tiles) is not charged") {
+    val file = createSizedSourceFile(1024L)
+    mockDownloadBudgetClient.nextResult = () =>
+      Future.successful(
+        DownloadBudgetResult.LimitReached(limitReachedBody, Some("60"))
+      )
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}/presign/slide_files/0/0_0.jpeg",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should not equal 429
+      response.getHeader("Location") should include("slide_files/0/0_0.jpeg")
+      mockDownloadBudgetClient.charges shouldBe empty
+    }
+  }
+
   test("get shortened presigned url") {
     val file = fileManager
       .create(
