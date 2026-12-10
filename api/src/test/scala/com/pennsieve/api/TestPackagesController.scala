@@ -27,7 +27,6 @@ import com.pennsieve.domain.StorageAggregation.{
   susers
 }
 import com.pennsieve.dtos.{
-  DownloadManifestDTO,
   ExtendedPackageDTO,
   FileDTO,
   PackageDTO,
@@ -2505,188 +2504,6 @@ class TestPackagesController
     }
   }
 
-  test("download-manifest produces a manifest for a simple package") {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile("file1", rootPackage)
-    createTestDownloadFile("file2.pdf", rootPackage)
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      // it is actually important that the "header" be the first key in the json, since the service
-      // consuming this endpoint is going to stream the json and want to  check the size and count up front
-      json.extract[Map[String, Any]].keySet.head shouldBe "header"
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 20
-      payload.header.count shouldBe 2
-      payload.data.length shouldBe 2
-
-      val fileNames = payload.data.map(_.fileName)
-      fileNames.contains("file1") shouldBe true
-      fileNames.contains("file2.pdf") shouldBe true
-
-      val packageNames = payload.data.map(_.packageName).toSet
-      packageNames shouldBe Set("root")
-    }
-  }
-
-  test(
-    "download-manifest produces a manifest for a simple package with one file"
-  ) {
-    val rootPackage =
-      createTestDownloadPackage(
-        "file1.ome.tiff",
-        packageType = PackageType.Image
-      )
-    createTestDownloadFile("file1.ome.tiff", rootPackage)
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      // it is actually important that the "header" be the first key in the json, since the service
-      // consuming this endpoint is going to stream the json and want to  check the size and count up front
-      json.extract[Map[String, Any]].keySet.head shouldBe "header"
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 10
-      payload.header.count shouldBe 1
-      payload.data.length shouldBe 1
-
-      payload.data.head.fileExtension shouldBe Some("ome.tiff")
-
-      payload.data.head.fileName shouldBe ("file1.ome.tiff")
-
-      payload.data.head.packageName shouldBe ("file1.ome.tiff")
-
-    }
-  }
-
-  test("download-manifest produces a manifest for a root empty collection") {
-    val emptyPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Collection)
-
-    val request = s"""{"nodeIds": ["${emptyPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      // it is actually important that the "header" be the first key in the json, since the service
-      // consuming this endpoint is going to stream the json and want to  check the size and count up front
-      json.extract[Map[String, Any]].keySet.head shouldBe "header"
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 0
-      payload.header.count shouldBe 0
-      payload.data.length shouldBe 0
-
-      val packageNames = payload.data.map(_.packageName).toSet
-      packageNames shouldBe Set() // empty collections are omitted
-    }
-  }
-
-  test("download-manifest produces a manifest with a nested empty collection") {
-    val root = createTestDownloadPackage("root")
-    val child1 =
-      createTestDownloadPackage(
-        "child1.pdf",
-        Some(root),
-        packageType = PackageType.Image
-      )
-    createTestDownloadFile("child1.pdf", child1)
-    val child2 =
-      createTestDownloadPackage("child2", Some(root))
-
-    val request = s"""{"nodeIds": ["${root.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      // it is actually important that the "header" be the first key in the json, since the service
-      // consuming this endpoint is going to stream the json and want to  check the size and count up front
-      json.extract[Map[String, Any]].keySet.head shouldBe "header"
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 10
-      payload.header.count shouldBe 1
-      payload.data.length shouldBe 1
-
-      val fileNames = payload.data.map(_.fileName)
-      fileNames.contains("child1.pdf") shouldBe true
-
-      val packageNames = payload.data.map(_.packageName).toSet
-      packageNames shouldBe Set("child1.pdf")
-    }
-  }
-
-  test(
-    "download-manifest produces a manifest for a simple package with file filter"
-  ) {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile("file1.pdf", rootPackage)
-    val file2 = createTestDownloadFile("file2", rootPackage)
-
-    val request =
-      s"""{"nodeIds": ["${rootPackage.nodeId}"], "fileIds": [${file2.id}]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 10
-      payload.header.count shouldBe 1
-      payload.data.length shouldBe 1
-
-      val fileNames = payload.data.map(_.fileName)
-      fileNames.contains("file1.pdf") shouldBe false
-      fileNames.contains("file2") shouldBe true
-    }
-  }
-
-  // Deleting a collection marks the entire subtree DELETING in the endpoint
-  // transaction, so there is no window where
-  // descendants of a deleted folder are still visible. These tests guard
-  // against that gap reopening.
-
   test("get package returns 404 for a deleted collection and its descendants") {
     val folder = createTestDownloadPackage("deleted-folder-get")
     val child =
@@ -2747,35 +2564,6 @@ class TestPackagesController
   }
 
   test(
-    "download-manifest returns 400 for a deleted collection and its descendants"
-  ) {
-    val folder = createTestDownloadPackage("deleted-folder-manifest")
-    val child = createTestDownloadPackage(
-      "child-of-deleted-manifest",
-      parent = Some(folder),
-      packageType = PackageType.PDF
-    )
-    createTestDownloadFile("gone.pdf", child)
-
-    secureContainer.packageManager
-      .delete(TraceId("test"), folder)
-      .await
-      .value
-
-    List(folder, child).foreach { pkg =>
-      val request = s"""{"nodeIds": ["${pkg.nodeId}"]}"""
-      postJson(
-        s"/download-manifest",
-        request,
-        headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-      ) {
-        status should equal(400)
-        response.body should include("not found")
-      }
-    }
-  }
-
-  test(
     "get package sources returns 404 for a descendant of a deleted collection"
   ) {
     val folder = createTestDownloadPackage("deleted-folder-sources")
@@ -2796,497 +2584,6 @@ class TestPackagesController
       headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(404)
-    }
-  }
-
-  test("download-manifest only returns source files") {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile(
-      "source.jpg",
-      rootPackage,
-      objectType = FileObjectType.Source,
-      processingState = FileProcessingState.Processed
-    )
-    createTestDownloadFile(
-      "view.jpg",
-      rootPackage,
-      objectType = FileObjectType.View,
-      processingState = FileProcessingState.NotProcessable
-    )
-    createTestDownloadFile(
-      "file.jpg",
-      rootPackage,
-      objectType = FileObjectType.File,
-      processingState = FileProcessingState.NotProcessable
-    )
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-
-      status should equal(200)
-
-      val payload = parsedBody.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 10
-      payload.header.count shouldBe 1
-      payload.data.map(_.fileName) should contain theSameElementsAs List(
-        "source.jpg"
-      )
-      payload.data.map(_.packageName) should contain theSameElementsAs List(
-        "root"
-      )
-    }
-  }
-
-  test(
-    "download-manifest given collections at multiple levels, produces a download manifest that represents the correct hierarchy"
-  ) {
-
-    /**
-      * root.1 (SELECTED, Collection)
-      *    child.1 (Image)
-      *        childFile
-      *    child.C1 (Collection)
-      *        grandChild.1 (2 files, Image)
-      *            grandChildFile1
-      *            grandChildFile2
-      *        grandChild.2 (1 file, Image)
-      *            grandChildFileFlat
-      */
-    val rootCollection1 = createTestDownloadPackage("root.1")
-
-    val childCollection1 =
-      createTestDownloadPackage(
-        "childFile.pdf",
-        Some(rootCollection1),
-        packageType = PackageType.Image
-      )
-    createTestDownloadFile("childFile.pdf", childCollection1)
-
-    val childCollectionC1 =
-      createTestDownloadPackage("child.C1", Some(rootCollection1))
-
-    val grandChildCollection1 =
-      createTestDownloadPackage(
-        "grandChild.1",
-        Some(childCollectionC1),
-        packageType = PackageType.Image
-      )
-    createTestDownloadFile("grandChildFile1.pdf", grandChildCollection1)
-    createTestDownloadFile("grandChildFile2", grandChildCollection1)
-
-    val grandChildCollection2 = createTestDownloadPackage(
-      "grandChildFileFlat.pdf",
-      Some(childCollectionC1),
-      PackageType.Image
-    )
-    createTestDownloadFile("grandChildFileFlat.pdf", grandChildCollection2)
-
-    /**
-      * root.2 (Collection)
-      *    child.2 (SELECTED, Collection)
-      *        grandChild.C2 (Image)
-      *           grandChildFileNoRoot
-      */
-    val rootCollection2 = createTestDownloadPackage("root.2")
-    val childCollection2 =
-      createTestDownloadPackage("child.2", Some(rootCollection2))
-    val grandChildCollectionC2 = createTestDownloadPackage(
-      "childFileNoRoot.pdf",
-      Some(childCollection2),
-      PackageType.Image
-    )
-    createTestDownloadFile("childFileNoRoot.pdf", grandChildCollectionC2)
-
-    /**
-      * root.3 (SELECTED, Image)
-      *    rootFile
-      */
-    val rootCollection3 =
-      createTestDownloadPackage("rootFile.pdf", packageType = PackageType.Image)
-    createTestDownloadFile("rootFile.pdf", rootCollection3)
-
-    val request =
-      s"""{"nodeIds": ["${rootCollection1.nodeId}", "${childCollection2.nodeId}", "${rootCollection3.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.data.length shouldBe 6
-      payload.header.count shouldBe 6
-
-      payload.data
-        .find(e => e.fileName == "childFile.pdf")
-        .get
-        .path should equal(List("root.1"))
-      payload.data
-        .find(e => e.fileName == "grandChildFile1.pdf")
-        .get
-        .path should equal(List("root.1", "child.C1", "grandChild.1"))
-      payload.data
-        .find(e => e.fileName == "grandChildFile2")
-        .get
-        .path should equal(List("root.1", "child.C1", "grandChild.1"))
-      payload.data
-        .find(e => e.fileName == "grandChildFileFlat.pdf")
-        .get
-        .path should equal(List("root.1", "child.C1"))
-      payload.data
-        .find(e => e.fileName == "childFileNoRoot.pdf")
-        .get
-        .path should equal(List("child.2"))
-      payload.data
-        .find(e => e.fileName == "rootFile.pdf")
-        .get
-        .path should equal(List.empty)
-
-    }
-  }
-
-  test("download-manifest can generate archives that cross datasets") {
-    val rootPackage =
-      createTestDownloadPackage("file1.pdf", packageType = PackageType.Image)
-    createTestDownloadFile("file1.pdf", rootPackage)
-    val dataset2 = secureDataSetManager
-      .create("Another", Some("Another Dataset"))
-      .await
-      .value
-    val rootPackage2 = createTestDownloadPackage(
-      "file2.pdf",
-      dataset = dataset2,
-      packageType = PackageType.Image
-    )
-    createTestDownloadFile("file2.pdf", rootPackage2)
-
-    val request =
-      s"""{"nodeIds": ["${rootPackage.nodeId}", "${rootPackage2.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-
-      val payload = json.extract[DownloadManifestDTO]
-      payload.header.size shouldBe 20
-      payload.header.count shouldBe 2
-      payload.data.length shouldBe 2
-
-      val fileNames = payload.data.map(_.fileName)
-      fileNames.contains("file2.pdf") shouldBe true
-      fileNames.contains("file1.pdf") shouldBe true
-    }
-  }
-
-  test(
-    "download-manifest returns bad request if one of the passed nodeIds does not exist"
-  ) {
-    val rootPackage = createTestDownloadPackage("root")
-    createTestDownloadFile("file1.pdf", rootPackage)
-
-    val request =
-      s"""{"nodeIds": ["${rootPackage.nodeId}", "foobar"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(400)
-    }
-  }
-
-  test(
-    "download-manifest returns bad request if access to the dataset of an external org is requested"
-  ) {
-    val rootPackage =
-      createTestDownloadPackage("root", packageType = PackageType.Image)
-    createTestDownloadFile("file1.pdf", rootPackage)
-
-    val requestWithAuthorizedPackage =
-      s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      requestWithAuthorizedPackage,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-    }
-
-    val externalOrgSecureContainer =
-      secureContainerBuilder(externalUser, externalOrganization)
-
-    externalOrgSecureContainer.datasetStatusManager.resetDefaultStatusOptions.await.value
-
-    val externalDataset = externalOrgSecureContainer.datasetManager
-      .create("Other", Some("Other Dataset"))
-      .await
-      .value
-
-    val externalPackage =
-      createTestDownloadPackage(
-        "other",
-        dataset = externalDataset,
-        user = externalUser,
-        packageManager = externalOrgSecureContainer.packageManager
-      )
-    createTestDownloadFile(
-      "fileOther.pdf",
-      externalPackage,
-      fileManager = externalOrgSecureContainer.fileManager
-    )
-
-    val requestWithExternalPackage =
-      s"""{"nodeIds": ["${rootPackage.nodeId}", "${externalPackage.nodeId}"]}"""
-
-    // the package in another org simply won't be found, so we end up sending in 2 node id's but only finding 1
-    postJson(
-      s"/download-manifest",
-      requestWithExternalPackage,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(400)
-    }
-  }
-
-  test(
-    "download-manifest returns unauthorized if access to an unauthorized package is requested"
-  ) {
-    val colleagueDataset = secureContainer.datasetManager
-      .create("colleague")
-      .await
-      .value
-
-    secureContainer.datasetManager
-      .switchOwner(colleagueDataset, loggedInUser, colleagueUser)
-      .await
-      .value
-
-    val colleaguePackage =
-      createTestDownloadPackage(
-        "colleague",
-        user = colleagueUser,
-        dataset = colleagueDataset,
-        packageType = PackageType.Image
-      )
-    createTestDownloadFile("fileColleague.pdf", colleaguePackage)
-
-    val requestWithColleaguePackage =
-      s"""{"nodeIds": ["${colleaguePackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      requestWithColleaguePackage,
-      headers = authorizationHeader(colleagueJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-    }
-
-    val otherPackage =
-      createTestDownloadPackage("other", packageType = PackageType.Image)
-    createTestDownloadFile("fileOther.pdf", otherPackage)
-
-    val requestWithUnauthorizedPackage =
-      s"""{"nodeIds": ["${colleaguePackage.nodeId}", "${otherPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      requestWithUnauthorizedPackage,
-      headers = authorizationHeader(colleagueJwt) ++ traceIdHeader()
-    ) {
-      status should equal(403)
-    }
-  }
-
-  test("download-manifest produces a manifest for files in an external bucket") {
-    // This tests that files stored in external/cross-account buckets (like discover buckets)
-    // are handled correctly by the download-manifest endpoint.
-    // The external bucket would typically require role assumption for presigned URLs,
-    // but the MockObjectStore handles this transparently in tests.
-
-    val externalBucketName = "sparc-dev-discover50-use1"
-
-    val rootPackage =
-      createTestDownloadPackage("external-pkg", packageType = PackageType.Image)
-    createTestDownloadFileInBucket(
-      "external-file.tif",
-      rootPackage,
-      externalBucketName
-    )
-
-    val request = s"""{"nodeIds": ["${rootPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-      val payload = json.extract[DownloadManifestDTO]
-
-      payload.header.count shouldBe 1
-      payload.data.length shouldBe 1
-
-      val entry = payload.data.head
-      entry.fileName shouldBe "external-file.tif"
-      entry.packageName shouldBe "external-pkg"
-
-      // The MockObjectStore returns URLs in the format file://$bucket/$key[?versionId=$s3VersionId]
-      // Verify that the external bucket name is correctly passed through
-      entry.url.toString should include(externalBucketName)
-      entry.url.getQuery shouldBe null
-    }
-  }
-
-  test(
-    "download-manifest produces a manifest for files across multiple buckets"
-  ) {
-    // Test that a manifest can contain files from both regular and external buckets
-
-    val regularBucketName = "pennsieve-storage-use1"
-    val externalBucketName = "sparc-dev-discover50-use1"
-
-    val rootCollection =
-      createTestDownloadPackage(
-        "mixed-bucket-collection",
-        packageType = PackageType.Collection
-      )
-
-    val regularPackage =
-      createTestDownloadPackage(
-        "regular-pkg",
-        parent = Some(rootCollection),
-        packageType = PackageType.Image
-      )
-    createTestDownloadFileInBucket(
-      "regular-file.pdf",
-      regularPackage,
-      regularBucketName
-    )
-
-    val externalPackage =
-      createTestDownloadPackage(
-        "external-pkg",
-        parent = Some(rootCollection),
-        packageType = PackageType.Image
-      )
-    createTestDownloadFileInBucket(
-      "external-file.tif",
-      externalPackage,
-      externalBucketName
-    )
-
-    val request = s"""{"nodeIds": ["${rootCollection.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-      val payload = json.extract[DownloadManifestDTO]
-
-      payload.header.count shouldBe 2
-      payload.data.length shouldBe 2
-
-      val regularEntry = payload.data.find(_.fileName == "regular-file.pdf")
-      val externalEntry = payload.data.find(_.fileName == "external-file.tif")
-
-      regularEntry shouldBe defined
-      externalEntry shouldBe defined
-
-      // Verify the correct bucket names are in the URLs
-      regularEntry.get.url.toString should include(regularBucketName)
-      externalEntry.get.url.toString should include(externalBucketName)
-    }
-  }
-
-  test(
-    "download-manifest produces a manifest with presigned URLs taking S3 versionId into account if file is published"
-  ) {
-
-    val storageBucket = "storage-bucket"
-    val publishBucket = "publish-bucket"
-
-    val publishedPackage =
-      createTestDownloadPackage(
-        "published-pkg",
-        packageType = PackageType.Image
-      )
-
-    val publishedS3VersionId = UUID.randomUUID().toString
-    val publishedFile = createTestDownloadFileInBucket(
-      "published-file.tif",
-      publishedPackage,
-      publishBucket,
-      publishedS3VersionId = Some(publishedS3VersionId)
-    )
-
-    val unpublishedPackage =
-      createTestDownloadPackage(
-        "unpublished-pkg",
-        packageType = PackageType.Image
-      )
-    val unpublishedFile = createTestDownloadFileInBucket(
-      "unpublished-file.tif",
-      unpublishedPackage,
-      storageBucket
-    )
-
-    val request =
-      s"""{"nodeIds": ["${publishedPackage.nodeId}", "${unpublishedPackage.nodeId}"]}"""
-
-    postJson(
-      s"/download-manifest",
-      request,
-      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
-    ) {
-      status should equal(200)
-
-      val json = parse(response.body)
-      val payload = json.extract[DownloadManifestDTO]
-
-      payload.header.count shouldBe 2
-      payload.data.length shouldBe 2
-
-      val publishedEntry =
-        payload.data.find(_.nodeId == publishedPackage.nodeId).value
-      publishedEntry.fileName shouldBe publishedFile.name
-      publishedEntry.packageName shouldBe publishedPackage.name
-
-      val unpublishedEntry =
-        payload.data.find(_.nodeId == unpublishedPackage.nodeId).value
-      unpublishedEntry.fileName shouldBe unpublishedFile.name
-      unpublishedEntry.packageName shouldBe unpublishedPackage.name
-
-      // The MockObjectStore returns URLs in the format file://$bucket/$key[?versionId=$s3VersionId]
-      // Verify that the publish bucket and versionId are correctly passed through
-      publishedEntry.url.toString should include(publishBucket)
-      publishedEntry.url.getQuery shouldBe s"versionId=$publishedS3VersionId"
-
-      unpublishedEntry.url.toString should include(storageBucket)
-      unpublishedEntry.url.getQuery shouldBe null
-
     }
   }
 
@@ -3708,6 +3005,32 @@ class TestPackagesController
   test("get presigned url") {
     val file = fileManager
       .create(
+        "View File",
+        FileType.PDF,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.NotProcessable,
+        0
+      )
+      .await
+      .value
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(200)
+      parsedBody
+        .extract[DownloadItemResponse]
+        .url shouldBe "file://s3bucketName/s3Path"
+    }
+  }
+
+  test("get presigned url of a source file is gone: downloads go through download-service") {
+    val file = fileManager
+      .create(
         "Source File",
         FileType.PDF,
         dataPackage,
@@ -3715,6 +3038,30 @@ class TestPackagesController
         "s3Path",
         objectType = FileObjectType.Source,
         processingState = FileProcessingState.Unprocessed,
+        0
+      )
+      .await
+      .value
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(410)
+      body should include("/downloads/files/url")
+    }
+  }
+
+  test("get presigned url signs a processed file") {
+    val file = fileManager
+      .create(
+        "Processed File",
+        FileType.PNG,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.File,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3734,13 +3081,13 @@ class TestPackagesController
   test("get shortened presigned url") {
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "s3bucketName",
         "s3Path",
-        objectType = FileObjectType.Source,
-        processingState = FileProcessingState.Unprocessed,
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3767,13 +3114,13 @@ class TestPackagesController
 
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         publishBucket,
         publishKey,
-        objectType = FileObjectType.Source,
-        processingState = FileProcessingState.Unprocessed,
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.NotProcessable,
         0,
         publishedS3VersionId = Some(s3VersionId)
       )
@@ -3794,13 +3141,13 @@ class TestPackagesController
   test("get presigned url does not include versionId for unpublished file") {
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "s3bucketName",
         "s3Path",
-        objectType = FileObjectType.Source,
-        processingState = FileProcessingState.Unprocessed,
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3820,13 +3167,13 @@ class TestPackagesController
     val s3VersionId = UUID.randomUUID().toString
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "publish-bucket",
         "70/files/source.pdf",
-        objectType = FileObjectType.Source,
-        processingState = FileProcessingState.Unprocessed,
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.NotProcessable,
         0,
         publishedS3VersionId = Some(s3VersionId)
       )
@@ -3865,7 +3212,7 @@ class TestPackagesController
       .value
 
     get(
-      s"/${dataPackage.nodeId}/files/${file.id}/presign/",
+      s"/${dataPackage.nodeId}/files/${file.id}/presign/slide.dzi",
       headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(302)
@@ -3889,11 +3236,46 @@ class TestPackagesController
       .value
 
     get(
-      s"/${dataPackage.nodeId}/files/${file.id}/presign/",
+      s"/${dataPackage.nodeId}/files/${file.id}/presign/slide.dzi",
       headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
     ) {
       status should equal(302)
       response.getHeader("Location") should not include "versionId"
+    }
+  }
+
+  test("download-manifest is gone: downloads go through download-service") {
+    val request = s"""{"nodeIds": ["${dataPackage.nodeId}"]}"""
+    postJson(
+      s"/download-manifest",
+      request,
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(410)
+      body should include("download service")
+    }
+  }
+
+  test("presign of a whole file is gone: downloads go through download-service") {
+    val file = fileManager
+      .create(
+        "Source File",
+        FileType.PDF,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.Source,
+        processingState = FileProcessingState.Unprocessed,
+        0
+      )
+      .await
+      .value
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}/presign/",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(410)
     }
   }
 
