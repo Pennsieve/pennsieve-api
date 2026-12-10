@@ -27,7 +27,6 @@ import com.pennsieve.domain.StorageAggregation.{
   susers
 }
 import com.pennsieve.dtos.{
-  DownloadManifestDTO,
   ExtendedPackageDTO,
   FileDTO,
   PackageDTO,
@@ -3246,7 +3245,7 @@ class TestPackagesController
   }
 
   test("download-manifest is gone: downloads go through download-service") {
-    val request = write(DownloadRequest(List(dataPackage.nodeId)))
+    val request = s"""{"nodeIds": ["${dataPackage.nodeId}"]}"""
     postJson(
       s"/download-manifest",
       request,
