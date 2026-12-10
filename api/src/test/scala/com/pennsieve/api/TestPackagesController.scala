@@ -3006,6 +3006,32 @@ class TestPackagesController
   test("get presigned url") {
     val file = fileManager
       .create(
+        "View File",
+        FileType.PDF,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.View,
+        processingState = FileProcessingState.Unprocessed,
+        0
+      )
+      .await
+      .value
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(200)
+      parsedBody
+        .extract[DownloadItemResponse]
+        .url shouldBe "file://s3bucketName/s3Path"
+    }
+  }
+
+  test("get presigned url of a source file is gone: downloads go through download-service") {
+    val file = fileManager
+      .create(
         "Source File",
         FileType.PDF,
         dataPackage,
@@ -3013,6 +3039,30 @@ class TestPackagesController
         "s3Path",
         objectType = FileObjectType.Source,
         processingState = FileProcessingState.Unprocessed,
+        0
+      )
+      .await
+      .value
+
+    get(
+      s"/${dataPackage.nodeId}/files/${file.id}",
+      headers = authorizationHeader(loggedInJwt) ++ traceIdHeader()
+    ) {
+      status should equal(410)
+      body should include("/downloads/files/url")
+    }
+  }
+
+  test("get presigned url signs a processed file") {
+    val file = fileManager
+      .create(
+        "Processed File",
+        FileType.PNG,
+        dataPackage,
+        "s3bucketName",
+        "s3Path",
+        objectType = FileObjectType.File,
+        processingState = FileProcessingState.Processed,
         0
       )
       .await
@@ -3032,12 +3082,12 @@ class TestPackagesController
   test("get shortened presigned url") {
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "s3bucketName",
         "s3Path",
-        objectType = FileObjectType.Source,
+        objectType = FileObjectType.View,
         processingState = FileProcessingState.Unprocessed,
         0
       )
@@ -3065,12 +3115,12 @@ class TestPackagesController
 
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         publishBucket,
         publishKey,
-        objectType = FileObjectType.Source,
+        objectType = FileObjectType.View,
         processingState = FileProcessingState.Unprocessed,
         0,
         publishedS3VersionId = Some(s3VersionId)
@@ -3092,12 +3142,12 @@ class TestPackagesController
   test("get presigned url does not include versionId for unpublished file") {
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "s3bucketName",
         "s3Path",
-        objectType = FileObjectType.Source,
+        objectType = FileObjectType.View,
         processingState = FileProcessingState.Unprocessed,
         0
       )
@@ -3118,12 +3168,12 @@ class TestPackagesController
     val s3VersionId = UUID.randomUUID().toString
     val file = fileManager
       .create(
-        "Source File",
+        "View File",
         FileType.PDF,
         dataPackage,
         "publish-bucket",
         "70/files/source.pdf",
-        objectType = FileObjectType.Source,
+        objectType = FileObjectType.View,
         processingState = FileProcessingState.Unprocessed,
         0,
         publishedS3VersionId = Some(s3VersionId)

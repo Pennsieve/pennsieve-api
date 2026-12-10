@@ -104,7 +104,7 @@ object PackagesController {
   // Where workspace downloads went (410 from the routes that used to sign
   // them here).
   val downloadMovedMessage: String =
-    "Downloads of workspace files moved to the download service (https://api2.pennsieve.io/downloads): use the Pennsieve agent or pennsieve-go, or POST /downloads/manifests. Large datasets are best analyzed where they are stored, with Pennsieve analysis and workflows."
+    "Downloads of workspace files moved to the download service (https://api2.pennsieve.io/downloads): use the Pennsieve agent, POST /downloads/files/url for one package's file, or POST /downloads/manifests for many. Large datasets are best analyzed where they are stored, with Pennsieve analysis and workflows."
 
   //Default values for retrieving Package children (i.e. other packages)
   val PackageChildrenDefaultLimit: Int = 100
@@ -846,7 +846,7 @@ class PackagesController(
   }
 
   val getFileOperation = (apiOperation[DownloadItemResponse]("getFile")
-    summary "returns a presigned s3 url for downloading a file"
+    summary "returns a presigned s3 url for a file made from the package's source (a view or file); source files come from download-service (POST /downloads/files/url on api2)"
     parameters (
       pathParam[String]("packageId").description("the id of the package"),
       pathParam[String]("id").description("the id of the file"),
@@ -876,6 +876,16 @@ class PackagesController(
 
         organization = secureContainer.organization
         file <- secureContainer.fileManager.get(fileId, pkg).orNotFound()
+
+        // A package's source file is a download, which goes through
+        // download-service (capped per user and workspace, and recorded).
+        // Files made from it for viewing (views and processed files) are
+        // still signed here for the viewers.
+        _ <- if (file.objectType == FileObjectType.Source)
+          EitherT.leftT[Future, Unit](
+            Gone(Error(PackagesController.downloadMovedMessage)): ActionResult
+          )
+        else EitherT.rightT[Future, ActionResult](())
 
         // Gate on scan_status: infected/failed → 403. See scan-service
         // docs §12.3. Clean, pending, scanning, unscanned, not_required,
