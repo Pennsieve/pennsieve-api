@@ -3011,7 +3011,7 @@ class TestPackagesController
         "s3bucketName",
         "s3Path",
         objectType = FileObjectType.View,
-        processingState = FileProcessingState.Unprocessed,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3061,7 +3061,7 @@ class TestPackagesController
         "s3bucketName",
         "s3Path",
         objectType = FileObjectType.File,
-        processingState = FileProcessingState.Processed,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3087,7 +3087,7 @@ class TestPackagesController
         "s3bucketName",
         "s3Path",
         objectType = FileObjectType.View,
-        processingState = FileProcessingState.Unprocessed,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3120,7 +3120,7 @@ class TestPackagesController
         publishBucket,
         publishKey,
         objectType = FileObjectType.View,
-        processingState = FileProcessingState.Unprocessed,
+        processingState = FileProcessingState.NotProcessable,
         0,
         publishedS3VersionId = Some(s3VersionId)
       )
@@ -3147,7 +3147,7 @@ class TestPackagesController
         "s3bucketName",
         "s3Path",
         objectType = FileObjectType.View,
-        processingState = FileProcessingState.Unprocessed,
+        processingState = FileProcessingState.NotProcessable,
         0
       )
       .await
@@ -3173,7 +3173,7 @@ class TestPackagesController
         "publish-bucket",
         "70/files/source.pdf",
         objectType = FileObjectType.View,
-        processingState = FileProcessingState.Unprocessed,
+        processingState = FileProcessingState.NotProcessable,
         0,
         publishedS3VersionId = Some(s3VersionId)
       )
