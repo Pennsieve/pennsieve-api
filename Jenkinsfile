@@ -57,10 +57,18 @@ timestamps {
                     parallel publishJarSteps
                 }
 
+                // F3.2 (Sprint 128): 'authorization-service' removed — the Scala
+                // authorization-service is being decommissioned (all callers read
+                // auth-service; its Dev ECS service is held at 0 tasks, infra#952).
+                // Dropping it here stops the service-deploy that was re-applying the
+                // Dev leaf and bouncing the scale-to-zero back to 1. Removing it from
+                // `services` also drops it from the `containers` publish list below
+                // (intended — no new authz images are needed during decommission).
+                // Re-add only if the decommission is reverted; the full F3 teardown
+                // removes the subproject entirely.
                 def services = [
                     'admin',
                     'api',
-                    'authorization-service',
                     'jobs'
                 ]
 
