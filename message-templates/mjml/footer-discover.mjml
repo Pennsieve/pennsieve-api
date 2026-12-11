@@ -44,11 +44,11 @@
         <mj-table container-background-color="#011f5b" padding="0" mj-class="footer-table">
           <tr style="height: 72px">
             <td class="footer-blackfynn-logo-wrap" align="center" width="44" height="72" style="padding: 0 14px 0 14px; background-color: #011f5b;">
-              <img class="footer-blackfynn-logo" align="center" src="https://app.pennsieve.net/static/emails/img/Pennsieve-Icon-White.png" alt="Pennsieve logo" height="32" width="32" />
+              <img class="footer-blackfynn-logo" align="center" src="https://email-assets.pennsieve.io/pennsieve-icon-white-v1.png" alt="Pennsieve logo" height="32" width="32" />
             </td>
             <td background-color="#5039F7" style="padding: 0 0 0 20px" vertical-align="center">
               <p class="social-wrap">
-                Follow us on <a href="https://twitter.com/pennsieve1"><img src="https://app.pennsieve.net/static/emails/img/Twitter_Logo_Desktop_2x.png" height="16" width="16" alt="Twitter logo"></a>&nbsp;<a href="https://twitter.com/pennsieve1">Twitter</a>
+                Follow us on <a href="https://twitter.com/pennsieve1"><img src="https://email-assets.pennsieve.io/twitter-logo-v1.png" height="16" width="16" alt="Twitter logo"></a>&nbsp;<a href="https://twitter.com/pennsieve1">Twitter</a>
               </p>
             </td>
           </tr>
