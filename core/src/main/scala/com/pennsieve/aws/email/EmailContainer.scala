@@ -22,6 +22,24 @@ import com.typesafe.scalalogging.Logger
 import net.ceedubs.ficus.Ficus._
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.sqs.SqsClient
+import software.amazon.awssdk.services.sqs.model.{
+  GetQueueAttributesRequest,
+  QueueAttributeName
+}
+
+import scala.util.control.NonFatal
+
+/** The one SQS client for the whole process.
+  *
+  * `AWSEmailContainer` is also mixed into the per-request secure containers,
+  * so building the client there would create a new connection pool for every
+  * request and never close it. An `SqsClient` is thread-safe and meant to be
+  * shared, so it lives here instead.
+  */
+private[email] object SharedSqsClient {
+  lazy val client: SqsClient =
+    SqsClient.builder().region(Region.US_EAST_1).build()
+}
 
 trait EmailContainer { self: Container =>
 
@@ -34,10 +52,7 @@ trait AWSEmailContainer extends EmailContainer { self: Container =>
     config.as[String]("email.service_queue_url")
 
   lazy val emailClient: EmailClient =
-    new EmailClient(
-      SqsClient.builder().region(Region.US_EAST_1).build(),
-      emailServiceQueueUrl
-    )
+    new EmailClient(SharedSqsClient.client, emailServiceQueueUrl)
 
   override lazy val emailer: Emailer = new QueueEmailer(emailClient)
 
@@ -50,9 +65,26 @@ trait AWSEmailContainer extends EmailContainer { self: Container =>
     */
   def verifyEmailConfig(): Unit = {
     locally(emailer)
-    emailLogger.info(
-      s"Sending platform emails through the email-service queue $emailServiceQueueUrl"
-    )
+    // A present URL can still be wrong, or the role can lack IAM/KMS access.
+    // One call confirms the queue is reachable. Warn instead of failing, so a
+    // brief SQS outage does not block a deploy.
+    try {
+      SharedSqsClient.client.getQueueAttributes(
+        GetQueueAttributesRequest
+          .builder()
+          .queueUrl(emailServiceQueueUrl)
+          .attributeNames(QueueAttributeName.QUEUE_ARN)
+          .build()
+      )
+      emailLogger.info(
+        s"Sending platform emails through the email-service queue $emailServiceQueueUrl"
+      )
+    } catch {
+      case NonFatal(e) =>
+        emailLogger.warn(
+          s"Could not reach the email-service queue $emailServiceQueueUrl at startup (${e.getMessage}); emails will fail to enqueue until this is fixed"
+        )
+    }
   }
 }
 

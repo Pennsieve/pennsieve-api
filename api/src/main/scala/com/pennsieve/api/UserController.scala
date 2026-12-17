@@ -397,15 +397,18 @@ class UserController(
 
         _ = userRequestedChange match {
           case true =>
-            insecureContainer.emailer
-              .send(messageToOld, EmailEventKey.unique())
-              .leftMap(error => InternalServerError(error.getMessage))
-              .toEitherT[Future]
-
-            insecureContainer.emailer
-              .send(messageToNew, EmailEventKey.unique())
-              .leftMap(error => InternalServerError(error.getMessage))
-              .toEitherT[Future]
+            // The address change has already been applied, so a failed
+            // enqueue must not fail the request, but it must not be silent.
+            List(messageToOld, messageToNew).foreach { message =>
+              insecureContainer.emailer
+                .send(message, EmailEventKey.unique())
+                .left
+                .foreach { error =>
+                  logger.error(
+                    s"EMAIL_ENQUEUE_FAILED: email-address-changed email was not enqueued: ${error.getMessage}"
+                  )
+                }
+            }
 
           case false =>
             Future.successful(()).toEitherT.coreErrorToActionResult()

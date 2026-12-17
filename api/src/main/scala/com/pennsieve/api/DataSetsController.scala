@@ -4315,14 +4315,25 @@ class DataSetsController(
           Future
             .delegate((publicationStatus.publicationType match {
               case PublicationType.Embargo =>
-                DataSetPublishingHelper.emailContributorsDatasetEmbargoed(
-                  insecureContainer,
-                  contributors,
-                  dataset,
-                  owner,
-                  publicationStatus.embargoReleaseDate.get,
-                  EmailEventKey.forPublicationStatus(publicationStatus.id)
-                )
+                publicationStatus.embargoReleaseDate match {
+                  case Some(embargoReleaseDate) =>
+                    DataSetPublishingHelper.emailContributorsDatasetEmbargoed(
+                      insecureContainer,
+                      contributors,
+                      dataset,
+                      owner,
+                      embargoReleaseDate,
+                      EmailEventKey.forPublicationStatus(publicationStatus.id)
+                    )
+                  case None =>
+                    // An embargo publication always has a release date, so
+                    // this is a data bug, not an enqueue failure. Say so
+                    // instead of letting it surface as EMAIL_ENQUEUE_FAILED.
+                    logger.error(
+                      s"Embargo publication status ${publicationStatus.id} for dataset ${dataset.nodeId} has no embargoReleaseDate; contributor emails were not sent"
+                    )
+                    EitherT.rightT[Future, ActionResult](())
+                }
               case PublicationType.Publication =>
                 DataSetPublishingHelper.emailContributorsDatasetPublished(
                   insecureContainer,

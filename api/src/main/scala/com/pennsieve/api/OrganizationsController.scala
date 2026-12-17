@@ -1494,6 +1494,12 @@ class OrganizationsController(
                     ),
                     EmailEventKey.unique()
                   )
+                  .left
+                  .foreach { error =>
+                    logger.error(
+                      s"EMAIL_ENQUEUE_FAILED: added-to-team email for team ${team.id} was not enqueued: ${error.getMessage}"
+                    )
+                  }
 
                 user
               }
