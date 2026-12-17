@@ -101,6 +101,11 @@ case class SetStorageRequest(size: Long)
 case class SetStorageResponse(storageUse: Map[String, Long])
 
 object PackagesController {
+  // Where workspace downloads went (410 from the routes that used to sign
+  // them here).
+  val downloadMovedMessage: String =
+    "Downloads of workspace files moved to the download service (https://api2.pennsieve.io/downloads): use the Pennsieve agent, POST /downloads/files/url for one package's file, or POST /downloads/manifests for many. Large datasets are best analyzed where they are stored, with Pennsieve analysis and workflows."
+
   //Default values for retrieving Package children (i.e. other packages)
   val PackageChildrenDefaultLimit: Int = 100
   val PackageChildrenMaxLimit: Int = 500
@@ -548,152 +553,17 @@ class PackagesController(
   val downloadManifestOperation = (apiOperation[DownloadManifestDTO](
     "download-package-manifest"
   )
-    summary "returns the tree structure, including signed s3 urls and the corresponding paths that will make up an archive to download"
+    summary "gone: download manifests come from download-service (POST /downloads/manifests on api2)"
     parameter bodyParam[DownloadRequest]("body")
       .description(
         "nodeIds: packages to include in the download, fileIds: optional, only return the provided files"
       ))
 
   post("/download-manifest", operation(downloadManifestOperation)) {
-
-    new AsyncResult {
-      val result =
-        for {
-          secureContainer <- getSecureContainer()
-          body <- extractOrErrorT[DownloadRequest](parsedBody)
-
-          packageHierarchy <- secureContainer.packageManager
-            .getPackageHierarchy(body.nodeIds, body.fileIds)
-            .coreErrorToActionResult()
-
-          (datasetIds, rootNodeIds, downloadResponse) = packageHierarchy
-            .foldLeft(
-              (
-                Set.empty[Int],
-                Set.empty[String],
-                DownloadManifestDTO(
-                  DownloadManifestHeader(0, 0L),
-                  List.empty[DownloadManifestEntry],
-                  List.empty[DownloadManifestBlockedEntry]
-                )
-              )
-            ) {
-              case ((datasetIds, rootNodeIds, downloadResponse), p) => {
-                // Gate on scan_status (see scan-service docs §12.3):
-                // infected/failed, and with the scan wait on pending/
-                // scanning, are routed into `blocked` with no presigned
-                // URL and their status; anything else (clean / unscanned /
-                // not_required / null) passes through to `data` with the
-                // status surfaced.
-                val newState =
-                  if (PackagesController.scanStatusBlocks(p.scanStatus) ||
-                    scanStatusWaits(p.scanStatus, scanWaitOnPending)) {
-                    val blockedEntry = DownloadManifestBlockedEntry(
-                      nodeId = p.nodeId,
-                      fileName = p.fileName,
-                      packageName = p.packageName,
-                      scanStatus = p.scanStatus.getOrElse("")
-                    )
-                    DownloadManifestDTO(
-                      DownloadManifestHeader(
-                        downloadResponse.header.count,
-                        downloadResponse.header.size,
-                        Some(
-                          downloadResponse.header.blockedCount.getOrElse(0) + 1
-                        )
-                      ),
-                      downloadResponse.data,
-                      downloadResponse.blocked :+ blockedEntry
-                    )
-                  } else {
-                    val newEntry: DownloadManifestEntry = DownloadManifestEntry(
-                      nodeId = p.nodeId,
-                      fileName = p.fileName,
-                      packageName = p.packageName,
-                      // append the package's own name to the path ONLY if it contains multiple files
-                      path =
-                        if (p.packageFileCount === 1)
-                          p.packageNamePath.toList
-                        else p.packageNamePath.toList :+ p.packageName,
-                      url = objectStore
-                        .getPresignedUrl(
-                          p.s3Bucket,
-                          p.s3Key,
-                          DateTime.now.plusMinutes(180).toDate,
-                          p.packageName,
-                          p.publishedS3VersionId
-                        )
-                        .toOption
-                        .get,
-                      size = p.size,
-                      fileExtension = Utilities.getFullExtension(p.s3Key),
-                      scanStatus = p.scanStatus
-                    )
-                    DownloadManifestDTO(
-                      DownloadManifestHeader(
-                        downloadResponse.header.count + 1,
-                        downloadResponse.header.size + p.size,
-                        downloadResponse.header.blockedCount
-                      ),
-                      downloadResponse.data :+ newEntry,
-                      downloadResponse.blocked
-                    )
-                  }
-                (
-                  datasetIds + p.datasetId,
-                  rootNodeIds + p.nodeIdPath.headOption.getOrElse(p.nodeId),
-                  newState
-                )
-              }
-            }
-
-          _ <- datasetIds.toList
-            .traverse(
-              datasetId =>
-                secureContainer.authorizeDatasetId(
-                  Set(DatasetPermission.ViewFiles)
-                )(datasetId)
-            )
-            .coreErrorToActionResult()
-
-          // these nodes did not exist in the result
-          unfoundNodes = body.nodeIds.filter(
-            nodeId => !rootNodeIds.contains(nodeId)
-          )
-
-          // but they could just be empty collections, in which case we don't want an error
-          emptyCollectionNodeIds <- secureContainer.packageManager
-            .getByNodeIds(unfoundNodes)
-            .map(packages => packages.map(_.nodeId))
-            .coreErrorToActionResult()
-
-          _ <- unfoundNodes
-            .traverse(
-              nodeId =>
-                checkOrErrorT[CoreError](
-                  emptyCollectionNodeIds.contains(nodeId)
-                )(PredicateError(s"$nodeId not found"))
-            )
-            .coreErrorToActionResult()
-
-          validNodeIds = (body.nodeIds.toSet
-            .diff(emptyCollectionNodeIds.toSet))
-            .toList
-
-          _ <- validNodeIds
-            .traverse(
-              nodeId =>
-                checkOrErrorT[CoreError](rootNodeIds.contains(nodeId))(
-                  PredicateError(s"$nodeId not found")
-                )
-            )
-            .coreErrorToActionResult()
-
-        } yield downloadResponse
-
-      override val is = result.value.map(OkResult)
-    }
-
+    // Workspace downloads go through download-service, which caps them per
+    // user and workspace and records them; this route signed links with no
+    // limit (a script pulled ~46 TB through it in November 2026).
+    halt(Gone(Error(PackagesController.downloadMovedMessage)))
   }
 
   def getMD5(f: File): Either[ActionResult, String] = {
@@ -976,7 +846,7 @@ class PackagesController(
   }
 
   val getFileOperation = (apiOperation[DownloadItemResponse]("getFile")
-    summary "returns a presigned s3 url for downloading a file"
+    summary "returns a presigned s3 url for a file made from the package's source (a view or file); source files come from download-service (POST /downloads/files/url on api2)"
     parameters (
       pathParam[String]("packageId").description("the id of the package"),
       pathParam[String]("id").description("the id of the file"),
@@ -1006,6 +876,16 @@ class PackagesController(
 
         organization = secureContainer.organization
         file <- secureContainer.fileManager.get(fileId, pkg).orNotFound()
+
+        // A package's source file is a download, which goes through
+        // download-service (capped per user and workspace, and recorded).
+        // Files made from it for viewing (views and processed files) are
+        // still signed here for the viewers.
+        _ <- if (file.objectType == FileObjectType.Source)
+          EitherT.leftT[Future, Unit](
+            Gone(Error(PackagesController.downloadMovedMessage)): ActionResult
+          )
+        else EitherT.rightT[Future, ActionResult](())
 
         // Gate on scan_status: infected/failed → 403. See scan-service
         // docs §12.3. Clean, pending, scanning, unscanned, not_required,
@@ -1091,6 +971,12 @@ class PackagesController(
           s"/$fn"
         }
       )
+
+    // A path within the file's view assets (a slide's DZI tiles) is what
+    // viewers fetch here; the whole file is a download, which goes through
+    // download-service.
+    if (filePath.forall(_.isEmpty))
+      halt(Gone(Error(PackagesController.downloadMovedMessage)))
 
     new AsyncResult {
       val s3url = for {

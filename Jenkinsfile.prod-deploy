@@ -6,10 +6,14 @@ timestamps {
             // Postgres migrations now run from the pennsieve-db-migrations
             // repo's own prod-deploy pipeline; this job only deploys services.
 
+            // F3.2 (Sprint 128): 'authorization-service' removed — the Scala
+            // authorization-service is being decommissioned. Dropping it here stops
+            // the parent Prod-deploy job from applying the Prod authz leaf. The Prod
+            // service keeps running on its current image until the Prod F3 teardown;
+            // this only stops future deploys to it. Re-add only if reverted.
             def services = [
                 'admin',
                 'api',
-                'authorization-service',
                 'jobs'
             ]
 
