@@ -24,7 +24,7 @@ import akka.actor.ActorSystem
 import cats.data.EitherT
 import cats.implicits._
 import com.pennsieve.auth.middleware.{ DatasetPermission, Jwt }
-import com.pennsieve.aws.email.{ Email, SesMessageResult }
+import com.pennsieve.aws.email.EmailSendResult
 import com.pennsieve.clients.{ DatasetAssetClient }
 import com.pennsieve.core.utilities.{
   checkOrError,
@@ -64,7 +64,6 @@ import com.pennsieve.managers.{ DatasetAssetsManager, DatasetManager }
 import com.pennsieve.models.PublicationStatus.Requested
 import com.pennsieve.models.PublicationType.Revision
 import com.pennsieve.models._
-import com.pennsieve.web.Settings
 import com.typesafe.scalalogging.LazyLogging
 import io.scalaland.chimney.dsl._
 import org.apache.commons.io.IOUtils
@@ -89,6 +88,37 @@ case class ValidatedPublicationStatusRequest(
 )
 
 case object DataSetPublishingHelper extends LazyLogging {
+
+  /** Sends to every recipient, even if one of them fails.
+    *
+    * `traverse` over an `EitherT` stops at the first `Left`, so one failed
+    * enqueue would silently drop the email for every later recipient. This
+    * attempts all of them, logs each failure with the EMAIL_ENQUEUE_FAILED
+    * marker, and returns the first failure (if any) so the caller still sees
+    * that something was not sent.
+    */
+  private implicit class TraverseAll[A](private val items: Seq[A]) {
+    def traverseAll(
+      send: A => EitherT[Future, ActionResult, EmailSendResult]
+    )(implicit
+      ec: ExecutionContext
+    ): EitherT[Future, ActionResult, List[EmailSendResult]] =
+      EitherT(Future.sequence(items.toList.map { item =>
+        send(item).value.map { result =>
+          result.left.foreach { _ =>
+            logger.error(
+              "EMAIL_ENQUEUE_FAILED: could not enqueue an email; the remaining recipients were still attempted"
+            )
+          }
+          result
+        }
+      }).map { results =>
+        results.collectFirst { case Left(error) => error } match {
+          case Some(error) => Left(error)
+          case None => Right(results.collect { case Right(r) => r })
+        }
+      })
+  }
 
   private def today(): String = {
     val format = new java.text.SimpleDateFormat("MM/dd/yyyy")
@@ -117,13 +147,14 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     owner: User,
     dataset: Dataset,
-    discoverDatasetId: Int
+    discoverDatasetId: Int,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
 
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .datasetContributorPublicationNotification(
@@ -134,16 +165,11 @@ case object DataSetPublishingHelper extends LazyLogging {
             )
 
           logger.info(
-            s"Sent email to ${contributorEmail} after succesfully publishing dataset ${dataset.nodeId} to discover"
+            s"Enqueuing email after succesfully publishing dataset ${dataset.nodeId} to discover"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = s"Dataset Published to Pennsieve Discover"
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -156,12 +182,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     reviewer: User,
-    owner: User
+    owner: User,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .datasetAcceptedForPublication(
@@ -171,19 +198,12 @@ case object DataSetPublishingHelper extends LazyLogging {
               contributorEmail
             )
 
-          val subject = "Dataset Accepted"
-
           logger.info(
-            s"Sent email to ${contributorEmail} after the dataset ${dataset.nodeId} was accepted for publication to discover"
+            s"Enqueuing email after the dataset ${dataset.nodeId} was accepted for publication to discover"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -196,12 +216,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     owner: User,
-    embargoDate: LocalDate
+    embargoDate: LocalDate,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .datasetEmbargoed(
@@ -212,19 +233,12 @@ case object DataSetPublishingHelper extends LazyLogging {
               emailAddress = contributorEmail
             )
 
-          val subject = "Dataset Under Embargo"
-
           logger.info(
-            s"Sent email to ${contributorEmail} after the dataset ${dataset.nodeId} was embargoed for publication to discover"
+            s"Enqueuing email after the dataset ${dataset.nodeId} was embargoed for publication to discover"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -236,12 +250,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     reviewer: User,
-    owner: User
+    owner: User,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .embargoedDatasetReleaseAccepted(
@@ -250,19 +265,13 @@ case object DataSetPublishingHelper extends LazyLogging {
               reviewer,
               contributorEmail
             )
-          val subject = "Dataset Release Accepted"
 
           logger.info(
-            s"Sent email to ${contributorEmail} after the request to release embargoed dataset ${dataset.nodeId} for publication to discover was accepted"
+            s"Enqueuing email after the request to release embargoed dataset ${dataset.nodeId} for publication to discover was accepted"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
         }
@@ -274,12 +283,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     owner: User,
-    discoverDatasetId: Int
+    discoverDatasetId: Int,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .embargoedDatasetReleased(
@@ -287,19 +297,13 @@ case object DataSetPublishingHelper extends LazyLogging {
               contributorEmail,
               discoverDatasetId
             )
-          val subject = "Dataset Released"
 
           logger.info(
-            s"Sent email to ${contributorEmail} after the embargoed dataset ${dataset.nodeId} was released for publication to discover"
+            s"Enqueuing email after the embargoed dataset ${dataset.nodeId} was released for publication to discover"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
         }
@@ -313,12 +317,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     reviewer: User,
     owner: User,
     org: Organization,
-    message: Option[String]
+    message: Option[String],
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val certainMessage = message.getOrElse("No information provided")
           val content = insecureContainer.messageTemplates
@@ -331,20 +336,12 @@ case object DataSetPublishingHelper extends LazyLogging {
               certainMessage
             )
 
-          val subject =
-            "Dataset Revision needed"
-
           logger.info(
-            s"Sent email to ${contributorEmail} after the dataset ${dataset.nodeId} was rejected for publication to discover"
+            s"Enqueuing email after the dataset ${dataset.nodeId} was rejected for publication to discover"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = content,
-              subject = subject
-            )
+            .send(content, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -358,12 +355,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     owner: User,
-    discoverDatasetId: Option[Int]
+    discoverDatasetId: Option[Int],
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message = insecureContainer.messageTemplates
             .datasetRevisionNotification(
@@ -373,20 +371,12 @@ case object DataSetPublishingHelper extends LazyLogging {
               dataset
             )
 
-          val subject =
-            "Dataset Revision"
-
           logger.info(
-            s"Sent email to ${contributorEmail} after accepting a request for revision for the dataset ${dataset.nodeId}"
+            s"Enqueuing email after accepting a request for revision for the dataset ${dataset.nodeId}"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -399,12 +389,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     contributors: Seq[ContributorDTO],
     dataset: Dataset,
     organization: Organization,
-    owner: User
+    owner: User,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, contributors.map(_.email))
-      .traverse { contributorEmail =>
+      .traverseAll { contributorEmail =>
         {
           val message =
             insecureContainer.messageTemplates
@@ -416,20 +407,12 @@ case object DataSetPublishingHelper extends LazyLogging {
                 contributorEmail
               )
 
-          val subject =
-            "Dataset Submitted for Review"
-
           logger.info(
-            s"Sent email to ${contributorEmail} after receiving a request for publication for the dataset ${dataset.nodeId}"
+            s"Enqueuing email after receiving a request for publication for the dataset ${dataset.nodeId}"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(contributorEmail),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -442,12 +425,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     owner: User,
     dataset: Dataset,
     organization: Organization,
-    publishers: Seq[User]
+    publishers: Seq[User],
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, Seq[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     publishers
-      .traverse { publisher =>
+      .traverseAll { publisher =>
         {
           val message =
             insecureContainer.messageTemplates
@@ -462,20 +446,12 @@ case object DataSetPublishingHelper extends LazyLogging {
                 emailAddress = publisher.email
               )
 
-          val subject =
-            "Dataset Submitted to Publishers for Review"
-
           logger.info(
-            s"Sent email to Publisher ${publisher.email} after receiving a request for publication for the dataset ${dataset.nodeId}"
+            s"Enqueuing email to a publisher after receiving a request for publication for the dataset ${dataset.nodeId}"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(publisher.email),
-              from = Settings.support_email,
-              message = message,
-              subject = subject
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
         }
@@ -488,12 +464,13 @@ case object DataSetPublishingHelper extends LazyLogging {
     owner: User,
     managers: List[User],
     organization: Organization,
-    dataset: Dataset
+    dataset: Dataset,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, List[SesMessageResult]] = {
+  ): EitherT[Future, ActionResult, List[EmailSendResult]] = {
     uniqueEmails(owner, managers.map(_.email))
-      .traverse { email =>
+      .traverseAll { email =>
         {
           val message = insecureContainer.messageTemplates
             .embargoAccessRequested(
@@ -505,16 +482,11 @@ case object DataSetPublishingHelper extends LazyLogging {
             )
 
           logger.info(
-            s"Sent email to ${email} after receiving a request to preview dataset ${dataset.nodeId}"
+            s"Enqueuing email after receiving a request to preview dataset ${dataset.nodeId}"
           )
 
           insecureContainer.emailer
-            .sendEmail(
-              to = Email(email),
-              from = Settings.support_email,
-              message = message,
-              subject = "Request to Access Data"
-            )
+            .send(message, eventKey)
             .leftMap(error => InternalServerError(error.getMessage))
             .toEitherT[Future]
 
@@ -528,10 +500,11 @@ case object DataSetPublishingHelper extends LazyLogging {
     manager: User,
     organization: Organization,
     dataset: Dataset,
-    discoverDatasetId: Option[Int]
+    discoverDatasetId: Option[Int],
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, SesMessageResult] = {
+  ): EitherT[Future, ActionResult, EmailSendResult] = {
 
     val message = insecureContainer.messageTemplates
       .embargoAccessApproved(
@@ -544,16 +517,11 @@ case object DataSetPublishingHelper extends LazyLogging {
       )
 
     logger.info(
-      s"Sent email to ${requestingUser.email} after accepting request to preview dataset ${dataset.nodeId}"
+      s"Enqueuing email after accepting request to preview dataset ${dataset.nodeId}"
     )
 
     insecureContainer.emailer
-      .sendEmail(
-        to = Email(requestingUser.email),
-        from = Settings.support_email,
-        message = message,
-        subject = "Request Accepted"
-      )
+      .send(message, eventKey)
       .leftMap(error => InternalServerError(error.getMessage))
       .toEitherT[Future]
   }
@@ -563,10 +531,11 @@ case object DataSetPublishingHelper extends LazyLogging {
     requestingUser: User,
     manager: User,
     organization: Organization,
-    dataset: Dataset
+    dataset: Dataset,
+    eventKey: String
   )(implicit
     ec: ExecutionContext
-  ): EitherT[Future, ActionResult, SesMessageResult] = {
+  ): EitherT[Future, ActionResult, EmailSendResult] = {
     val message = insecureContainer.messageTemplates
       .embargoAccessDenied(
         dataset = dataset,
@@ -577,16 +546,11 @@ case object DataSetPublishingHelper extends LazyLogging {
       )
 
     logger.info(
-      s"Sent email to ${requestingUser.email} after denying a request to preview dataset ${dataset.nodeId}"
+      s"Enqueuing email after denying a request to preview dataset ${dataset.nodeId}"
     )
 
     insecureContainer.emailer
-      .sendEmail(
-        to = Email(requestingUser.email),
-        from = Settings.support_email,
-        message = message,
-        subject = "Request Denied"
-      )
+      .send(message, eventKey)
       .leftMap(error => InternalServerError(error.getMessage))
       .toEitherT[Future]
   }

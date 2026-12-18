@@ -20,7 +20,7 @@ import cats.data._
 import cats.implicits._
 import com.pennsieve.audit.middleware.Auditor
 import com.pennsieve.aws.cognito.CognitoClient
-import com.pennsieve.aws.email.Email
+import com.pennsieve.aws.email.EmailEventKey
 import com.pennsieve.core.utilities.FutureEitherHelpers
 import com.pennsieve.core.utilities.FutureEitherHelpers.implicits._
 import com.pennsieve.domain.StorageAggregation.susers
@@ -397,25 +397,18 @@ class UserController(
 
         _ = userRequestedChange match {
           case true =>
-            insecureContainer.emailer
-              .sendEmail(
-                to = Email(oldEmail),
-                from = Settings.support_email,
-                message = messageToOld,
-                subject = s"Your email address has changed"
-              )
-              .leftMap(error => InternalServerError(error.getMessage))
-              .toEitherT[Future]
-
-            insecureContainer.emailer
-              .sendEmail(
-                to = Email(newEmail),
-                from = Settings.support_email,
-                message = messageToNew,
-                subject = s"Your email address has changed"
-              )
-              .leftMap(error => InternalServerError(error.getMessage))
-              .toEitherT[Future]
+            // The address change has already been applied, so a failed
+            // enqueue must not fail the request, but it must not be silent.
+            List(messageToOld, messageToNew).foreach { message =>
+              insecureContainer.emailer
+                .send(message, EmailEventKey.unique())
+                .left
+                .foreach { error =>
+                  logger.error(
+                    s"EMAIL_ENQUEUE_FAILED: email-address-changed email was not enqueued: ${error.getMessage}"
+                  )
+                }
+            }
 
           case false =>
             Future.successful(()).toEitherT.coreErrorToActionResult()
